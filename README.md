@@ -1,4 +1,4 @@
-# Clash Royale replay collector（自用版）
+# Clash Royale replay collector
 
 基于 [arronwang01/cr-collector](https://github.com/arronwang01/cr-collector) 的采集器和协调器。
 协调器已部署在用户自己的 Cloudflare 账号；多台电脑共享任务、去重记录和原始数据。
@@ -42,32 +42,12 @@ Python Worker、D1 和私有 R2 已部署。本机不需要一直开机，也不
 - 只有显式执行上传脚本，才会将指定导出文件发往 Hugging Face 的
   `Sslmj/cr-replaydata`。采集和导出不会自动上传。
 
-## 在这台电脑开始采集
+## 另一台电脑如何加入
 
-双击 **`start-cloud.bat`**。它使用已批准的 `data/cloud-machine.json` 连接云端，
-不启动本地协调器。出现 RoyaleAPI 登录或验证页面时，在采集浏览器中手动完成。
-
-管理员操作在项目目录执行：
-
-```bat
-.venv\Scripts\python coordinator\cloud.py --stats
-.venv\Scripts\python coordinator\cloud.py --machines
-.venv\Scripts\python coordinator\cloud.py --approve ABC234
-.venv\Scripts\python coordinator\cloud.py --revoke m_MACHINE_ID
-.venv\Scripts\python coordinator\cloud.py --add-players tags.txt
-.venv\Scripts\python coordinator\cloud.py --failures
-.venv\Scripts\python coordinator\cloud.py --retry-failed --stats
-```
-
-`--machines` 显示申请码、机器 ID、状态和进度；撤销使用机器 ID。
-管理员凭据保存在忽略提交的 `data/cloud-admin.json`，只留在这台管理电脑上。
-它与旧的本地协调器凭据相互独立；不要分发整个项目目录。
-
-## 让另一台电脑加入
-
-将 **`data/collector-client.zip`** 解压到另一台自己的电脑，安装 Python 3 和 Google Chrome，
-双击 **`join-cloud.bat`**。首次安装依赖后会显示六位申请码并等待批准。
-在管理电脑执行上面的 `--approve` 命令后，采集器才打开浏览器。
+安装 Python 3 和 Google Chrome，双击 **`join-cloud.bat`**。首次安装依赖后会显示六位申请码并等待批准。
+在管理电脑执行 
+```.\.venv\Scripts\python.exe coordinator\cloud.py --approve RUUDRX```
+命令后，采集器才打开浏览器。
 
 可选机器名称及只申请不采集：
 
