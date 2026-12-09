@@ -45,15 +45,11 @@ UPSTREAM_SERVERS = connection.UPSTREAM_SERVERS
 # page format changed: stop rather than fill the database with unusable records.
 MAX_BAD_IN_A_ROW = 10
 HISTORY_PAGES_PER_PLAYER = 20
-# Replay requests (/data/replay), retries included: 5 s apart per machine, start to start
-# (user, 2026-11-30). RoyaleAPI allows about 100 replays per UTC day; an over-limit answer
-# stops the run (AccountBlocked) instead of asking again. The coordinator's
-# request_interval_min/max is not used for RoyaleAPI pacing (the deployed Worker still
-# sends an old 8-15 s upload value).
+# RoyaleAPI data requests, including replay retries, are spaced start to start.
+# The optional local setting overrides the default without changing the coordinator's pace.
 SOURCE_INTERVAL = 5.0
-# Every other RoyaleAPI data request (history pages): 5 s after the previous request.
-# Opening pages (startup, the login page, Cloudflare re-checks) is not paced.
-DATA_INTERVAL_MIN, DATA_INTERVAL_MAX = 5.0, 5.0
+SOURCE_INTERVAL_MAX = 10.0
+SOURCE_INTERVAL_FILE = Path(__file__).resolve().parent.parent / "data" / "source-interval.txt"
 # Uploads to the coordinator: 5 s apart.
 SUBMIT_INTERVAL = 5.0
 # Coordinator calls never use a proxy. urllib otherwise honours HTTP_PROXY and the system
@@ -80,10 +76,6 @@ def local_server(server: str) -> str:
 HOME = Path.home() / ".cr-scraper"
 PROFILE = HOME / "browser"
 STATE = HOME / "state.json"
-
-# An active player used by upstream to prove login with a real replay.
-PROBE_PLAYER = "C2J2V29GJ"
-
 
 class OwnProfilePages(Pages):
     """Pages, but backed by a persistent profile this program owns.
@@ -167,7 +159,12 @@ class OwnProfilePages(Pages):
             except (OSError, ValueError, TypeError):
                 print("  Could not save local source diagnostics; response validation still applies.", flush=True)
             status, _, body, retry_after = response
-            if (status == 200 and urllib.parse.urlsplit(url).path == "/data/replay"
+            path = urllib.parse.urlsplit(url).path
+            if status == 429:
+                wait = self.limiter.blocked(retry_after_seconds(retry_after))
+                detail = f"; RoyaleAPI requests a {wait:g}s wait" if wait > 0 else ""
+                raise AccountBlocked(f"RoyaleAPI returned HTTP 429 for {path}{detail}")
+            if (status == 200 and path == "/data/replay"
                     and "you are over your rate limit" in body.lower()):
                 try:
                     payload = json.loads(body)
@@ -266,13 +263,14 @@ def post(server, token, path, body, retries=0):
     server = local_server(server)
     data = json.dumps(body).encode()
     req = urllib.request.Request(f"{server.rstrip('/')}{path}", data=data,
-                                 headers={"Content-Type": "application/json", "User-Agent": "cr-collector/3.0",
-                                          "X-Token": token})
+                                 headers={"Content-Type": "application/json", "X-Token": token})
     delay, tries, errors = 3, 0, 0
     while True:
-        if path == "/submit" and body.get("battles") and SUBMIT_PACE is not None:
+        if SUBMIT_PACE is not None and (
+                (path == "/submit" and body.get("battles"))
+                or (path == "/priority/submit" and body.get("replay_response"))):
             SUBMIT_PACE.acquire()
-        if ACTIVE_LEASES is not None and path in ("/reserve", "/submit", "/fail"):
+        if ACTIVE_LEASES is not None and path in ("/reserve", "/submit", "/priority/submit", "/fail"):
             ACTIVE_LEASES.check()
         try:
             with DIRECT.open(req, timeout=120) as r:
@@ -280,7 +278,7 @@ def post(server, token, path, body, retries=0):
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise SystemExit("the coordinator rejected this machine's token (unapproved or revoked)")
-            if e.code == 409 and path in ("/reserve", "/submit", "/fail", "/release"):
+            if e.code == 409 and path in ("/reserve", "/submit", "/priority/submit", "/fail", "/release"):
                 raise LeaseLost("the coordinator refused a stale work lease") from None
             if e.code in (429, 502, 503, 504) or (e.code == 500 and errors < 4):
                 errors += e.code == 500
@@ -302,7 +300,7 @@ def post(server, token, path, body, retries=0):
 def get(server, path, token=None):
     server = local_server(server)
     req = urllib.request.Request(f"{server.rstrip('/')}{path}",
-                                 headers={"User-Agent": "cr-collector/3.0", **({"X-Token": token} if token else {})})
+                                 headers={"X-Token": token} if token else {})
     with DIRECT.open(req, timeout=60) as r:
         return json.loads(r.read())
 
@@ -353,17 +351,21 @@ class RandomInterval:
 
 class CollectionLimiter(RandomInterval):
     """The RoyaleAPI schedule, one serial stream per machine:
-    - replay requests: SOURCE_INTERVAL between starts (the coordinator's interval is ignored);
-    - any data request: a random DATA_INTERVAL_MIN-MAX after the previous one;
+    - history pages and replays share a randomly spaced stream of requests;
     - 429 cooldowns hold both. All of it survives a restart."""
 
     FLOOR = SOURCE_INTERVAL
-    DEFAULT_MAX = SOURCE_INTERVAL
+    DEFAULT_MAX = SOURCE_INTERVAL_MAX
 
-    def __init__(self, state, config=None):
-        super().__init__(None)   # fixed pace; config kept in the signature for callers
+    def __init__(self, state, config=None, *, interval=None):
+        # The coordinator's config remains separate from the local source interval.
+        if interval is None:
+            interval = (self.FLOOR, self.DEFAULT_MAX)
+        elif isinstance(interval, (int, float)):
+            interval = (interval, interval)
+        minimum, maximum = interval
+        super().__init__({"request_interval_min": minimum, "request_interval_max": maximum})
         self.state = state
-        self.backoff = 0.0
         now, mono = time.time(), time.monotonic()
         cooldown = float(state.get("royaleapi_retry_at") or 0) - now
 
@@ -372,7 +374,7 @@ class CollectionLimiter(RandomInterval):
         def saved(key, cap):
             return max(0.0, cooldown, min(float(state.get(key) or 0) - now, cap))
 
-        self.next_start = mono + saved("royaleapi_next_start", DATA_INTERVAL_MAX)
+        self.next_start = mono + saved("royaleapi_next_start", self.maximum)
         self.next_replay = mono + saved("royaleapi_next_replay", self.maximum)
 
     def acquire(self, replay=False):
@@ -383,9 +385,9 @@ class CollectionLimiter(RandomInterval):
                 break
             (self.sleep or time.sleep)(remaining)
         mono = time.monotonic()
-        self.next_start = mono + random.uniform(DATA_INTERVAL_MIN, DATA_INTERVAL_MAX)
+        self.next_start = mono + random.uniform(self.minimum, self.maximum)
         if replay:
-            self.next_replay = mono + random.uniform(self.minimum, self.maximum)
+            self.next_replay = self.next_start
         wall = time.time()
         self.state["royaleapi_next_start"] = wall + (self.next_start - mono)
         self.state["royaleapi_next_replay"] = wall + (self.next_replay - mono)
@@ -395,7 +397,7 @@ class CollectionLimiter(RandomInterval):
         """A page was just loaded outside acquire(): keep the history gap from now."""
         mono = time.monotonic()
         self.next_start = max(self.next_start,
-                              mono + random.uniform(DATA_INTERVAL_MIN, DATA_INTERVAL_MAX))
+                              mono + random.uniform(self.minimum, self.maximum))
         self.state["royaleapi_next_start"] = time.time() + (self.next_start - mono)
         save_state(self.state)
 
@@ -404,26 +406,43 @@ class CollectionLimiter(RandomInterval):
         self.acquire(replay=urllib.parse.urlsplit(address).path == "/data/replay")
 
     def blocked(self, retry_after=0.0):
-        self.backoff = min(900.0, max(60.0, self.backoff * 2))
-        wait = max(self.backoff, retry_after)
-        self.next_start = max(self.next_start, time.monotonic() + wait)
-        self.next_replay = max(self.next_replay, time.monotonic() + wait)
-        self.state["royaleapi_retry_at"] = time.time() + wait
+        if not math.isfinite(retry_after) or retry_after <= 0:
+            return 0.0
+        resume = time.monotonic() + retry_after
+        self.next_start = max(self.next_start, resume)
+        self.next_replay = max(self.next_replay, resume)
+        self.state["royaleapi_retry_at"] = max(
+            float(self.state.get("royaleapi_retry_at") or 0), time.time() + retry_after)
         save_state(self.state)
-        return wait
+        return retry_after
 
     def ok(self):
-        self.backoff = 0.0
+        pass
 
 
-def wait_for_saved_cooldown(state):
+def load_source_interval():
+    try:
+        value = SOURCE_INTERVAL_FILE.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return SOURCE_INTERVAL, SOURCE_INTERVAL_MAX
+
+    try:
+        minimum = maximum = float(value)
+    except ValueError:
+        try:
+            minimum, maximum = map(float, value.split("-", 1))
+        except ValueError:
+            minimum = maximum = 0.0
+    if SOURCE_INTERVAL <= minimum <= maximum and math.isfinite(maximum):
+        return minimum, maximum
+    raise ValueError(f"{SOURCE_INTERVAL_FILE} must contain an interval or an ascending range "
+                     f"of at least {SOURCE_INTERVAL:g} seconds (for example, 5-10)")
+
+
+def check_saved_cooldown(state):
     remaining = float(state.get("royaleapi_retry_at") or 0) - time.time()
     if remaining > 0:
-        print(f"  saved rate-limit cooldown: {remaining:.0f}s remaining before opening RoyaleAPI",
-              flush=True)
-        while remaining > 0:
-            time.sleep(min(remaining, 30.0))
-            remaining = float(state["royaleapi_retry_at"]) - time.time()
+        raise SystemExit(f"  STOPPED: saved RoyaleAPI cooldown has {math.ceil(remaining):g}s remaining.")
 
 
 class AccountBlocked(RuntimeError):
@@ -473,46 +492,20 @@ def wanted(cards, allow, block):
 
 
 def ensure_login(client, pages):
-    """Open the login page and wait until a real replay fetch succeeds.
-
-    Every attempt to *detect* login was wrong in a different way: navigating to /me threw
-    away what the person was typing, the session cookie is set for anonymous visitors too,
-    and Cloudflare 403s the request API whether signed in or not.
-
-    So this does not detect anything. It tries the actual work - fetching one replay, which
-    is the only login-gated call - and treats success as proof. A test that IS the work
-    cannot report a state the work does not have.
-    """
+    """Check the signed-in page without consuming a history or replay request."""
     try:
-        pages.auth.goto("https://royaleapi.com/login", wait_until="domcontentloaded",
-                        timeout=60_000)
-    except Exception:                                          # noqa: BLE001
-        pass
-    print("\n  Checking access with a real history page and replay.")
-    print("  If already signed in, keep this browser open; no new login is assumed necessary.")
-    print("  If the site asks you to sign in, do so in the browser window.\n",
-          flush=True)
-
-    started = time.monotonic()
-    while time.monotonic() - started < 3600:
-        pages.auth.wait_for_timeout(15_000)
-        try:
-            print(f"  access check: reading {PROBE_PLAYER}'s latest history page", flush=True)
-            rows = pipeline.player_battles(client, PROBE_PLAYER, max_pages=1)
-            rows = [r for r in rows if r.get("replay_tag")]
-            if not rows:
-                print("  access check: the probe player has no recorded replay; "
-                      "continuing with queued players. Their real requests still must pass validation.",
-                      flush=True)
-                return True
-            print("  access check: history read; fetching one replay", flush=True)
-            pipeline.fetch_replay(client, rows[0])
-            print("  logged in, thanks. working.\n", flush=True)
+        if client.logged_in():
             return True
-        except AccountBlocked as exc:
-            raise SystemExit(f"  STOPPED: {exc}") from None
-        except Exception as exc:                               # noqa: BLE001
-            print(f"  access check failed: {type(exc).__name__}: {exc}", flush=True)
+        pages.auth.goto("https://royaleapi.com/login", wait_until="domcontentloaded", timeout=60_000)
+        pages.auth.bring_to_front()
+        print("  Sign in to RoyaleAPI in the collector's Chrome window.", flush=True)
+        started = time.monotonic()
+        while time.monotonic() - started < 3600:
+            pages.auth.wait_for_timeout(15_000)
+            if client.logged_in():
+                return True
+    except AccountBlocked as exc:
+        raise SystemExit(f"  STOPPED: {exc}") from None
     return False
 
 
@@ -743,6 +736,61 @@ def do_group(client, server, token, units, cfg, name):
     return sink.kept, failed_now
 
 
+def priority_quota_message(quota):
+    reset = quota.get("reset") or ""
+    message = "RoyaleAPI reports zero replay requests remaining."
+    if reset.isascii() and reset.isdecimal() and len(reset) <= 10:
+        timestamp = dt.datetime.fromtimestamp(int(reset), dt.timezone.utc).isoformat()
+        message += f" The source reports a reset at {timestamp}."
+    return message
+
+
+def do_priority(client, server, token, unit, quota):
+    tag = unit["replay_tag"]
+    lease = {"unit_id": unit["unit_id"], "lease_id": unit["lease_id"]}
+    reserved = post(server, token, "/reserve", dict(lease, tags=[tag]))
+    if tag in reserved["known"]:
+        post(server, token, "/priority/submit", lease)
+        return 0, 0
+    if tag not in reserved["reserved"]:
+        post(server, token, "/release", lease)
+        time.sleep(5)
+        return 0, 0
+
+    params = unit["request"]
+    outbox = connection.ReplayOutbox(server, priority=True)
+    record = outbox.load(params)
+    if record is None:
+        quota.clear()
+        try:
+            raw = client.get("/data/replay", params, auth=True)
+            data = json.loads(raw)
+            if not isinstance(data, dict) or type(data.get("success")) is not bool:
+                raise ValueError("replay response lacks a boolean success field")
+            if not data["success"]:
+                raise pipeline.ReplayRefused(f"replay {tag} refused (success: false; cause not established)")
+            replay = replay_payload.ReplayHTML()
+            replay.feed(data["html"])
+            if replay.replay_id != tag or not replay.timeline:
+                raise ValueError("replay response lacks the requested timeline")
+        except pipeline.ReplayRefused as exc:
+            if quota.get("remaining") == "0":
+                raise AccountBlocked(priority_quota_message(quota)) from None
+            REFUSALS.hit(exc)
+            raise
+        except (ClearanceExpired, AuthError, RateLimited) as exc:
+            if account_level(exc):
+                raise AccountBlocked(str(exc)) from None
+            raise
+        REFUSALS.served()
+        record = {"request": params, "replay_response": raw}
+        outbox.save(record)
+    post(server, token, "/priority/submit", dict(lease, replay_response=record["replay_response"]))
+    outbox.acknowledge([record])
+    print(f"  priority {unit['priority']} | {tag}: saved to the coordinator", flush=True)
+    return 1, 0
+
+
 def main():
     global PINNED_SERVER, ACTIVE_LEASES, SUBMIT_PACE
     ap = argparse.ArgumentParser()
@@ -792,6 +840,7 @@ def main():
         args.server = local_server(args.server)  # refuse before the browser even opens
         if args.join_only:
             return
+        source_interval = load_source_interval()
         startup_config = get(args.server, "/config", args.token)  # establish approval before any source requests
     except (ValueError, OSError) as exc:
         raise SystemExit(f"machine connection unavailable ({type(exc).__name__}: {exc}); "
@@ -805,17 +854,26 @@ def main():
     print(f"\n  Clash Royale replay collector\n  volunteer id: {name}")
     print(f"  server: {args.server}\n  profile: {PROFILE}\n")
 
-    wait_for_saved_cooldown(state)
-    limiter = CollectionLimiter(state, startup_config)
+    check_saved_cooldown(state)
+    limiter = CollectionLimiter(state, startup_config, interval=source_interval)
     pages = OwnProfilePages(limiter)
     save_state(state)
     SUBMIT_PACE = RandomInterval()
-    replay_pace = (f"one every {limiter.minimum:g}s" if limiter.minimum == limiter.maximum
-                   else f"random {limiter.minimum:g}-{limiter.maximum:g}s apart")
-    print(f"  RoyaleAPI replays: {replay_pace}, retries included; other data requests "
-          f"(history pages): random {DATA_INTERVAL_MIN:g}-{DATA_INTERVAL_MAX:g}s apart; opening pages is not paced; "
+    source_pace = (f"{limiter.minimum:g}s" if limiter.minimum == limiter.maximum
+                   else f"random {limiter.minimum:g}-{limiter.maximum:g}s")
+    print(f"  RoyaleAPI data requests (replays, history pages and retries): {source_pace} apart; "
+          "opening pages is not paced; "
           f"uploads to the coordinator: {SUBMIT_PACE.minimum:g}s apart", flush=True)
     client = Client(pages, limiter=limiter, batch=1, recover_batch=False)
+    replay_quota = {}
+    if startup_config.get("priority_replays"):
+        def remember_quota(response):
+            url = urllib.parse.urlsplit(response.url)
+            if url.hostname == "royaleapi.com" and url.path == "/data/replay":
+                replay_quota.update(remaining=response.headers.get("x-ratelimit-remaining"),
+                                    reset=response.headers.get("x-ratelimit-reset"))
+
+        pages._ctx.on("response", remember_quota)
     # Save each response before fetching the next; refusal streaks still stop at five.
     units = []
     try:
@@ -838,8 +896,9 @@ def main():
                 print("  coordinator settings unavailable; retrying in 5s", flush=True)
                 time.sleep(5)
                 continue
-            units = post(args.server, args.token, "/claim",
-                         {"worker": name, "n": 1})["units"]
+            claim = post(args.server, args.token, "/claim",
+                         {"worker": name, "n": 1, "priority_replays": True})
+            units = claim["units"]
             if not units:
                 hint = ""
                 if urllib.parse.urlsplit(args.server).scheme == "http":
@@ -850,8 +909,13 @@ def main():
                 continue
             ACTIVE_LEASES = LeaseHeartbeat(args.server, args.token, units).start()
             pages.lease_guard = ACTIVE_LEASES
+            priority = units[0].get("kind") == "replay"
+            replay_quota.clear()
             try:
-                kept, failed_now = do_group(client, args.server, args.token, units, cfg, name)
+                if priority:
+                    kept, failed_now = do_priority(client, args.server, args.token, units[0], replay_quota)
+                else:
+                    kept, failed_now = do_group(client, args.server, args.token, units, cfg, name)
             except LeaseLost as exc:
                 raise SystemExit(f"  STOPPED: {exc}. Unfinished players remain available to resume.") from None
             except AccountBlocked as exc:
@@ -889,6 +953,8 @@ def main():
             state["collected"] = total
             save_state(state)
             print(f"  total collected by you: {total}\n", flush=True)
+            if priority and replay_quota.get("remaining") == "0":
+                raise SystemExit("  STOPPED: " + priority_quota_message(replay_quota))
             if failed_in_a_row >= FAILED_PLAYERS_STOP:
                 raise SystemExit(
                     f"\n  STOPPED: {failed_in_a_row} players in a row failed - that points at the\n"

@@ -37,8 +37,9 @@ FORM_SUFFIX = re.compile(r"-(ev\d+|hero)$")
 
 # Cards whose ability RoyaleAPI shows as a separate timeline event (data-ability 1),
 # besides the hero forms (-hero). Same list as the game data's champions.
-CHAMPIONS = frozenset({"archer-queen", "boss-bandit", "goblinstein", "golden-knight",
-                       "little-prince", "mighty-miner", "monk", "skeleton-king", "terry"})
+CHAMPIONS = frozenset({"archer-queen", "barbarian-king", "boss-bandit", "goblinstein",
+                       "golden-knight", "little-prince", "mighty-miner", "monk",
+                       "skeleton-king", "terry"})
 TABLE_ROWS = ("total", "troop", "building", "spell", "ability")
 
 

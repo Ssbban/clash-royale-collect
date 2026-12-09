@@ -23,8 +23,10 @@ OUTBOX_ROOT = Path.home() / ".cr-scraper" / "outbox"
 
 class ReplayOutbox:
     """Original evidence survives a killed collector or an unavailable coordinator."""
-    def __init__(self, server):
+    def __init__(self, server, *, priority=False):
         self.folder = OUTBOX_ROOT / hashlib.sha256(origin(server).encode()).hexdigest()[:24]
+        if priority:
+            self.folder /= "priority"
 
     def path(self, params):
         key = json.dumps(params, sort_keys=True, separators=(",", ":"))
@@ -109,7 +111,7 @@ def request(server, path, body=None, *, token=None, timeout=20):
     server = origin(server)
     if not path.startswith("/") or path.startswith("//") or "?" in path or "#" in path:
         raise ValueError("invalid coordinator endpoint")
-    headers = {"Content-Type": "application/json", "User-Agent": "cr-collector/3.0"}
+    headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Token"] = token
     data = None if body is None else json.dumps(body).encode("utf-8")
