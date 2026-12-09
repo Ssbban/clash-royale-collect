@@ -61,6 +61,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+DIRECT.addheaders = [("User-Agent", connection.COORDINATOR_USER_AGENT)]
 PINNED_SERVER = None
 ACTIVE_LEASES = None
 SUBMIT_PACE = None

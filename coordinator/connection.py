@@ -64,7 +64,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Cloudflare rejects urllib's default User-Agent on workers.dev endpoints.
+COORDINATOR_USER_AGENT = "Python"
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+DIRECT.addheaders = [("User-Agent", COORDINATOR_USER_AGENT)]
 
 
 def origin(value: str) -> str:
