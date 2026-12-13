@@ -371,7 +371,7 @@ class Client:
                     print(f"  HTTP 429: waiting {cooldown:.0f}s (Retry-After={wait:g}s); "
                           f"batch={self._live}", flush=True)
                 elif all(status == 200 and refusal(body) is None and "/login" not in final
-                         for status, final, body, _ in results):
+                         for status, final, body, *_ in results):
                     if self.recover_batch:
                         self._live = min(self.batch, self._live + 1)
                     self.limiter.ok()
