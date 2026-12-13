@@ -538,8 +538,14 @@ def ensure_login(client, pages):
         started = time.monotonic()
         while time.monotonic() - started < 3600:
             pages.auth.wait_for_timeout(15_000)
-            if client.logged_in():
-                return True
+            try:
+                if client.logged_in():
+                    return True
+            except Exception as exc:                                # noqa: BLE001
+                # Signing in moves the tab between pages (RoyaleAPI, Discord); a check that
+                # lands mid-navigation just tries again at the next poll.
+                if "context was destroyed" not in str(exc) and "navigation" not in str(exc):
+                    raise
     except AccountBlocked as exc:
         raise SystemExit(f"  STOPPED: {exc}") from None
     return False
