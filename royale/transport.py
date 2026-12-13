@@ -53,7 +53,8 @@ _FETCH_JS = """async (urls) => Promise.all(urls.map(async (u) => {
         if (new URL(r.url).origin !== location.origin) {
             return [-1, r.url, '', ''];
         }
-        return [r.status, r.url, await r.text(), r.headers.get('retry-after') || ''];
+        return [r.status, r.url, await r.text(), r.headers.get('retry-after') || '',
+                ['x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset'].map(h => r.headers.get(h) || '').join(',')];
     } catch (e) {
         return [0, u, String(e), ''];
     } finally {
@@ -327,7 +328,7 @@ class Client:
                 results = self.pages.fetch([url(p) for _, p in chunk], auth)
                 self._next_batch_at = time.monotonic() + self.batch_interval
                 blocked, wait = False, 0.0
-                for (idx, path), (status, final, body, retry_after) in zip(chunk, results):
+                for (idx, path), (status, final, body, retry_after, *_) in zip(chunk, results):
                     last_status[idx] = status
                     if status == -1:
                         settle(idx, AuthError(f"{path} was redirected off royaleapi.com to {final}",

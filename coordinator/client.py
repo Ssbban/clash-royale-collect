@@ -45,6 +45,9 @@ UPSTREAM_SERVERS = connection.UPSTREAM_SERVERS
 # page format changed: stop rather than fill the database with unusable records.
 MAX_BAD_IN_A_ROW = 10
 HISTORY_PAGES_PER_PLAYER = 20
+# Daily replay cap (user, 2026-12-13): x-ratelimit-limit - 1, but never below this; below it
+# a warning is printed and the full limit is used.
+DAILY_CAP_MIN = 95
 # RoyaleAPI data requests, including replay retries, are spaced start to start.
 # The optional local setting overrides the default without changing the coordinator's pace.
 SOURCE_INTERVAL = 5.0
@@ -146,6 +149,7 @@ class OwnProfilePages(Pages):
     def fetch(self, urls, auth=False):
         if self.lease_guard is not None:
             self.lease_guard.check()
+        self._stop_if_cap_reached(urls)
         started = time.monotonic()
         for address in urls:
             path = urllib.parse.urlsplit(address).path
@@ -159,8 +163,10 @@ class OwnProfilePages(Pages):
                     print(f"  source HTTP {response[0]}: failure response saved locally: {saved}", flush=True)
             except (OSError, ValueError, TypeError):
                 print("  Could not save local source diagnostics; response validation still applies.", flush=True)
-            status, _, body, retry_after = response
+            status, _, body, retry_after, *extra = response
             path = urllib.parse.urlsplit(url).path
+            if status == 200 and path == "/data/replay" and extra:
+                self._check_daily_cap(extra[0])
             if status == 429:
                 wait = self.limiter.blocked(retry_after_seconds(retry_after))
                 detail = f"; RoyaleAPI requests a {wait:g}s wait" if wait > 0 else ""
@@ -179,6 +185,35 @@ class OwnProfilePages(Pages):
                     wait = self.limiter.blocked(max(retry_after_seconds(retry_after), until_reset))
                     raise AccountBlocked(f"RoyaleAPI reports a replay rate limit; cooldown at least {wait:g}s")
         return result
+
+    def _check_daily_cap(self, header):
+        """Stop for the day once this account's replay use reaches the cap.
+
+        RoyaleAPI reports `x-ratelimit-limit` / `-remaining` / `-reset` (a UTC calendar day) on
+        every /data/replay answer. The cap is limit - 1, never below DAILY_CAP_MIN; if limit - 1
+        is below it, a warning is printed and the full limit is used. Read from the server, so
+        it holds across restarts and for every machine signed in to the same account."""
+        try:
+            limit, remaining, reset = (int(v) for v in header.split(","))
+        except ValueError:
+            return                       # headers missing: nothing to count with
+        cap = limit - 1
+        if cap < DAILY_CAP_MIN:
+            print(f"  WARNING: RoyaleAPI replay limit is {limit}; limit - 1 = {cap} is below "
+                  f"{DAILY_CAP_MIN}, so the cap is the full limit ({limit})", flush=True)
+            cap = limit
+        used = limit - remaining
+        print(f"    replays used today: {used} of cap {cap} (site limit {limit})", flush=True)
+        if used >= cap:
+            # Keep this answer (it is already paid for); the next replay request stops the run.
+            self.cap_reached = (reset, f"daily replay cap reached ({used} of {cap}, site limit {limit})")
+
+    def _stop_if_cap_reached(self, urls):
+        reached = getattr(self, "cap_reached", None)
+        if reached and any(urllib.parse.urlsplit(u).path == "/data/replay" for u in urls):
+            reset, reason = reached
+            wait = self.limiter.blocked(max(60.0, reset - time.time() + 60))
+            raise AccountBlocked(f"{reason}; waiting {wait:g}s until the 00:00 UTC reset")
 
     def renew(self, auth, address=None):
         if self.lease_guard is not None:

@@ -16,7 +16,7 @@ class ResponseAudit:
 
     def record(self, url, response, elapsed):
         from royale.transport import refusal
-        status, final, body, retry_after = response
+        status, final, body, retry_after, *_ = response
         path = urlsplit(url).path
         try:
             data = json.loads(body)
