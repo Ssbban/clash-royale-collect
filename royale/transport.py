@@ -394,5 +394,5 @@ class Client:
 
     def logged_in(self) -> bool:
         """/me answers 200 for a real session and redirects to /login otherwise."""
-        status, final, _, _ = self.pages.fetch([url("/me")], auth=True)[0]
+        status, final, *_ = self.pages.fetch([url("/me")], auth=True)[0]
         return status == 200 and "/login" not in final
